@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FamilyGuard Private – Parent Dashboard</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <div class="brand-icon">🛡️</div>
+        <div>
+          <h1>FamilyGuard Private</h1>
+          <p class="subtitle">Secure Local Wi-Fi Family Safety Communication</p>
+        </div>
+      </div>
+      <div class="header-badges">
+        <span id="networkPill" class="badge badge-neutral">Scanning LAN...</span>
+        <span id="androidPill" class="badge badge-danger">Android Offline</span>
+        <span id="sessionPill" class="badge badge-neutral">No Active Session</span>
+      </div>
+    </header>
+
+    <!-- Main Content Grid -->
+    <main class="dashboard-grid">
+      <!-- Left Column: Video Player & Session Controls -->
+      <section class="video-section">
+        <div class="video-card">
+          <div class="video-header">
+            <div class="video-title">
+              <span class="live-dot" id="liveDot"></span>
+              <span id="sessionStatusText">Live Feed</span>
+              <span id="sessionTimer" class="timer">00:00</span>
+            </div>
+            <div class="video-actions">
+              <span id="recordingBadge" class="badge badge-rec hidden">● RECORDING</span>
+              <button id="fullscreenBtn" class="btn btn-icon" title="Toggle Fullscreen">⛶</button>
+            </div>
+          </div>
+
+          <div class="video-viewport" id="videoViewport">
+            <!-- WebRTC Remote Video -->
+            <video id="remoteVideo" autoplay playsinline></video>
+            
+            <!-- Audio-only or Idle Placeholder -->
+            <div id="videoPlaceholder" class="placeholder-overlay">
+              <div class="placeholder-icon" id="placeholderIcon">📹</div>
+              <h3 id="placeholderTitle">No Active Session</h3>
+              <p id="placeholderSubtitle">Pair your Android device and click "Request Live Video" or "Request Audio-Only".</p>
+            </div>
+
+            <!-- Diagnostics Overlay HUD -->
+            <div class="video-hud" id="videoHud">
+              <div>Resolution: <span id="hudResolution">--</span></div>
+              <div>Bitrate: <span id="hudBitrate">--</span> kbps</div>
+              <div>Signaling RTT: <span id="hudRtt">--</span> ms</div>
+            </div>
+          </div>
+
+          <!-- Live Session Controls -->
+          <div class="controls-toolbar">
+            <!-- Idle / Not in session controls -->
+            <div class="btn-group" id="requestControls">
+              <button id="requestVideoBtn" class="btn btn-primary" disabled>
+                📹 Request Live Video
+              </button>
+              <button id="requestAudioBtn" class="btn btn-secondary" disabled>
+                🎙️ Request Audio-Only
+              </button>
+            </div>
+
+            <!-- Active session controls -->
+            <div class="btn-group hidden" id="activeControls">
+              <button id="cameraSwitchBtn" class="btn btn-secondary">
+                🔄 Switch Camera (Front/Rear)
+              </button>
+              <button id="toggleMicBtn" class="btn btn-secondary">
+                🎙️ Mute Parent Mic
+              </button>
+              <button id="toggleAudioBtn" class="btn btn-secondary">
+                🔊 Mute Child Audio
+              </button>
+              <button id="requestRecordingBtn" class="btn btn-warning">
+                ⏺️ Request Recording Consent
+              </button>
+              <button id="endSessionBtn" class="btn btn-danger">
+                🛑 End Session
+              </button>
+            </div>
+          </div>
+
+          <!-- Recording Controls & Downloads -->
+          <div id="recordingSection" class="recording-bar hidden">
+            <div class="recording-info">
+              <span class="rec-dot"></span>
+              <span>Local Recording Active (Explicit Consent Granted)</span>
+            </div>
+            <div class="recording-buttons">
+              <button id="stopRecordingBtn" class="btn btn-sm btn-danger">Stop Recording</button>
+              <a id="downloadRecordingLink" class="btn btn-sm btn-success hidden" download="familyguard-session.webm">⬇️ Download Recording</a>
+              <button id="discardRecordingBtn" class="btn btn-sm btn-secondary hidden">🗑️ Discard</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Connection Diagnostics Panel -->
+        <div class="diagnostics-card">
+          <h3>⚡ Connection & Diagnostics</h3>
+          <div class="diag-grid">
+            <div class="diag-item">
+              <span class="diag-label">WebRTC Peer State</span>
+              <span class="diag-val" id="diagPeerState">New</span>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">ICE Connection</span>
+              <span class="diag-val" id="diagIceState">Disconnected</span>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Media Encryption</span>
+              <span class="diag-val text-success">DTLS-SRTP (Mandatory)</span>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Network Topology</span>
+              <span class="diag-val text-accent">Direct LAN (Host Candidates)</span>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Android Battery</span>
+              <span class="diag-val" id="diagBattery">--</span>
+            </div>
+            <div class="diag-item">
+              <span class="diag-label">Android Wi-Fi</span>
+              <span class="diag-val" id="diagWifi">--</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Pairing, Logs & Privacy -->
+      <aside class="sidebar">
+        <!-- Pairing Card -->
+        <div class="sidebar-card">
+          <div class="card-header">
+            <h3>🔒 Device Pairing</h3>
+            <button id="regeneratePinBtn" class="btn btn-xs btn-secondary" title="Generate new PIN">New PIN</button>
+          </div>
+          <p class="card-desc">Enter this 6-digit PIN on the FamilyGuard Android app to pair over local Wi-Fi.</p>
+          <div class="pin-display" id="pairingPinDisplay">------</div>
+          <div class="pairing-status" id="pairingStatusMsg">Waiting for Android device connection...</div>
+          
+          <div class="lan-info">
+            <span class="info-label">Local Server IP(s):</span>
+            <ul id="localIpList" class="ip-list">
+              <li>Checking network interfaces...</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Session Activity Audit Log -->
+        <div class="sidebar-card log-card">
+          <div class="card-header">
+            <h3>📜 Session Activity Log</h3>
+            <span class="badge badge-neutral" id="logCountBadge">0 events</span>
+          </div>
+          <div class="activity-log" id="activityLog">
+            <div class="log-entry log-system">
+              <span class="log-time">--:--:--</span>
+              <span class="log-msg">System initialized. Awaiting device pairing.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Privacy & Security Checklist -->
+        <div class="sidebar-card privacy-card">
+          <h3>🛡️ Privacy Architecture Guarantees</h3>
+          <ul class="privacy-list">
+            <li><span class="chk">✓</span> <strong>100% Local Wi-Fi:</strong> No cloud, STUN, or TURN servers.</li>
+            <li><span class="chk">✓</span> <strong>Encrypted Media:</strong> WebRTC DTLS-SRTP mandatory encryption.</li>
+            <li><span class="chk">✓</span> <strong>Explicit Consent:</strong> Android device must accept session prompts.</li>
+            <li><span class="chk">✓</span> <strong>No Stealth Recording:</strong> Recording requires secondary user consent.</li>
+            <li><span class="chk">✓</span> <strong>Foreground Transparency:</strong> Persistent notification and active camera indicator.</li>
+          </ul>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
