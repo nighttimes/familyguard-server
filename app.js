@@ -16,6 +16,9 @@ let pairingToken = null;
 let rttPingInterval = null;
 let activeConnectionTest = null;
 let sessionRequestTimeout = null;
+let currentSessionId = null;
+let selectedDeviceId = '';
+let knownAndroidDevices = [];
 
 // DOM Elements
 const networkPill = document.getElementById('networkPill');
@@ -35,6 +38,7 @@ const activeControls = document.getElementById('activeControls');
 const testWakeBtn = document.getElementById('testWakeBtn');
 const requestVideoBtn = document.getElementById('requestVideoBtn');
 const requestAudioBtn = document.getElementById('requestAudioBtn');
+const deviceSelect = document.getElementById('deviceSelect');
 const testBannerIcon = document.getElementById('testBannerIcon');
 const testBannerTitle = document.getElementById('testBannerTitle');
 const testBannerRtt = document.getElementById('testBannerRtt');
@@ -215,6 +219,9 @@ async function handleSignalingMessage(msg) {
       if (msg.success) {
         pairingToken = msg.token;
         addLogEntry('Auth', 'Dashboard authenticated successfully', 'system');
+        if (Array.isArray(msg.androidDevices)) {
+          updateAndroidDevicesList(msg.androidDevices);
+        }
         setAndroidOnline(Boolean(msg.androidOnline));
       } else {
         addLogEntry('Auth', `Authentication rejected: ${msg.message}`, 'security');
@@ -224,6 +231,9 @@ async function handleSignalingMessage(msg) {
 
     case 'peer-status': {
       if (msg.role === 'android') {
+        if (Array.isArray(msg.androidDevices)) {
+          updateAndroidDevicesList(msg.androidDevices);
+        }
         const isOnline = (msg.status === 'online');
         setAndroidOnline(isOnline);
       }
@@ -235,8 +245,8 @@ async function handleSignalingMessage(msg) {
         if (payload.battery !== undefined) {
           diagBattery.textContent = `${payload.battery}% ${payload.isCharging ? '⚡' : ''}`;
         }
-        if (payload.wifi) {
-          diagWifi.textContent = `${payload.wifi.ssid || 'Wi-Fi'} (${payload.wifi.rssi || '-'} dBm)`;
+        if (payload.network || payload.wifi) {
+          diagWifi.textContent = payload.network || `${payload.wifi.ssid || 'Wi-Fi'} (${payload.wifi.rssi || '-'} dBm)`;
         }
       }
       break;
@@ -244,14 +254,16 @@ async function handleSignalingMessage(msg) {
 
     case 'session-response': {
       clearSessionRequestTimeout();
-      const { accepted, reason, sessionType } = payload || {};
+      const { sessionId, accepted, reason, sessionType } = payload || {};
       if (accepted) {
-        addLogEntry('Session', `Android user accepted ${sessionType} session request!`, 'session');
+        currentSessionId = sessionId || currentSessionId;
+        addLogEntry('Session', `Android device accepted ${sessionType} session (${currentSessionId?.slice(0, 8) || 'live'})`, 'session');
         placeholderTitle.textContent = 'Connecting Live Feed...';
         placeholderSubtitle.textContent = 'Authorization granted! Establishing encrypted stream...';
         placeholderIcon.textContent = '🔄';
         await startWebRtcSession(sessionType, false); // Dashboard will create offer
       } else {
+        currentSessionId = null;
         addLogEntry('Session', `Android user rejected session request. Reason: ${reason || 'User declined'}`, 'security');
         alert(`Session Request Rejected: ${reason || 'Android device user declined the request.'}`);
         resetSessionUI();
@@ -274,6 +286,9 @@ async function handleSignalingMessage(msg) {
 
     case 'connection-test-result': {
       const resPayload = payload || {};
+      if (Array.isArray(resPayload.androidDevices)) {
+        updateAndroidDevicesList(resPayload.androidDevices);
+      }
       if (activeConnectionTest && (!resPayload.testId || resPayload.testId === activeConnectionTest.testId)) {
         const resolver = activeConnectionTest.resolve;
         activeConnectionTest = null;
@@ -291,17 +306,24 @@ async function handleSignalingMessage(msg) {
     }
 
     case 'webrtc-answer': {
-      addLogEntry('WebRTC', 'Received remote WebRTC Answer', 'session');
-      if (peerConnection) {
-        await peerConnection.setRemoteDescription(new RTCSessionDescription(payload));
+      if (!peerConnection) break;
+      if (peerConnection.signalingState !== 'have-local-offer') {
+        console.warn('Ignoring duplicate/out-of-state WebRTC answer; signalingState =', peerConnection.signalingState);
+        break;
       }
+      addLogEntry('WebRTC', 'Received remote WebRTC Answer', 'session');
+      await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: payload.type || 'answer', sdp: payload.sdp }));
       break;
     }
 
     case 'ice-candidate': {
       if (peerConnection && payload) {
         try {
-          await peerConnection.addIceCandidate(new RTCIceCandidate(payload));
+          await peerConnection.addIceCandidate(new RTCIceCandidate({
+            candidate: payload.candidate,
+            sdpMid: payload.sdpMid,
+            sdpMLineIndex: payload.sdpMLineIndex
+          }));
         } catch (e) {
           console.warn('Error adding ICE candidate:', e);
         }
@@ -385,6 +407,41 @@ function clearSessionRequestTimeout() {
   }
 }
 
+function updateAndroidDevicesList(devices) {
+  knownAndroidDevices = Array.isArray(devices) ? devices : [];
+  if (!deviceSelect) return;
+
+  const prevValue = selectedDeviceId || deviceSelect.value;
+  deviceSelect.innerHTML = '';
+
+  if (knownAndroidDevices.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'No Phone Online';
+    deviceSelect.appendChild(opt);
+    selectedDeviceId = '';
+    return;
+  }
+
+  knownAndroidDevices.forEach((dev) => {
+    const opt = document.createElement('option');
+    opt.value = dev.deviceId;
+    const netTag = dev.telemetry?.network ? ` • ${dev.telemetry.network}` : '';
+    opt.textContent = `${dev.deviceName || 'Android Phone'}${netTag}`;
+    deviceSelect.appendChild(opt);
+  });
+
+  const stillExists = knownAndroidDevices.some(d => d.deviceId === prevValue);
+  selectedDeviceId = stillExists ? prevValue : knownAndroidDevices[knownAndroidDevices.length - 1].deviceId;
+  deviceSelect.value = selectedDeviceId;
+}
+
+if (deviceSelect) {
+  deviceSelect.addEventListener('change', () => {
+    selectedDeviceId = deviceSelect.value;
+  });
+}
+
 function setAndroidOnline(online) {
   if (online) {
     androidPill.textContent = 'Android Online';
@@ -437,7 +494,11 @@ function sendConnectionTestProbe(timeoutMs = 6000) {
 
     ws.send(JSON.stringify({
       type: 'connection-test',
-      payload: { testId, wakeUp: true }
+      payload: {
+        testId,
+        wakeUp: true,
+        targetDeviceId: selectedDeviceId || null
+      }
     }));
   });
 }
@@ -595,57 +656,82 @@ function sendSessionRequest(sessionType) {
 
   ws.send(JSON.stringify({
     type: 'session-request',
-    payload: { sessionType }
+    payload: {
+      sessionType,
+      targetDeviceId: selectedDeviceId || null
+    }
   }));
 }
 
 // Initialize WebRTC PeerConnection
 async function startWebRtcSession(sessionType, isIncomingOffer) {
+  if (peerConnection) {
+    try { peerConnection.close(); } catch (e) {}
+    peerConnection = null;
+  }
   currentSessionType = sessionType;
   remoteStream = new MediaStream();
   remoteVideo.srcObject = remoteStream;
+  remoteVideo.muted = isAudioMuted;
 
   peerConnection = new RTCPeerConnection(rtcConfig);
+  const activePc = peerConnection;
 
   // Monitor connection states
-  peerConnection.onconnectionstatechange = () => {
-    diagPeerState.textContent = peerConnection.connectionState;
-    if (peerConnection.connectionState === 'connected') {
+  activePc.onconnectionstatechange = () => {
+    if (activePc !== peerConnection) return;
+    diagPeerState.textContent = activePc.connectionState;
+    if (activePc.connectionState === 'connected') {
       onSessionConnected();
-    } else if (['disconnected', 'failed', 'closed'].includes(peerConnection.connectionState)) {
-      diagPeerState.textContent = peerConnection.connectionState;
+    } else if (['disconnected', 'failed', 'closed'].includes(activePc.connectionState)) {
+      diagPeerState.textContent = activePc.connectionState;
     }
   };
 
-  peerConnection.oniceconnectionstatechange = () => {
-    diagIceState.textContent = peerConnection.iceConnectionState;
+  activePc.oniceconnectionstatechange = () => {
+    if (activePc !== peerConnection) return;
+    diagIceState.textContent = activePc.iceConnectionState;
   };
 
   // ICE Candidates -> Send to Android over WebSocket
-  peerConnection.onicecandidate = (event) => {
+  activePc.onicecandidate = (event) => {
+    if (activePc !== peerConnection) return;
     if (event.candidate) {
+      const c = event.candidate.toJSON ? event.candidate.toJSON() : {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid,
+        sdpMLineIndex: event.candidate.sdpMLineIndex
+      };
       ws.send(JSON.stringify({
         type: 'ice-candidate',
-        payload: event.candidate
+        payload: { ...c, sessionId: currentSessionId }
       }));
     }
   };
 
   // Handle incoming media tracks from Android
-  peerConnection.ontrack = (event) => {
+  activePc.ontrack = (event) => {
+    if (activePc !== peerConnection) return;
     addLogEntry('WebRTC', `Received track: ${event.track.kind}`, 'session');
     remoteStream.addTrack(event.track);
     if (event.track.kind === 'video') {
       videoPlaceholder.classList.add('hidden');
       remoteVideo.classList.remove('hidden');
     }
+    remoteVideo.play().catch(() => {
+      // Browser autoplay with sound blocked until user gesture -> start muted cleanly so video plays!
+      remoteVideo.muted = true;
+      isAudioMuted = true;
+      if (toggleAudioBtn) toggleAudioBtn.textContent = '🔊 Unmute Child Audio';
+      remoteVideo.play().catch(() => {});
+    });
     onSessionConnected();
   };
 
   // Add transceivers for two-way audio and incoming video
-  peerConnection.addTransceiver('audio', { direction: 'sendrecv' });
+  activePc.addTransceiver('audio', { direction: 'sendrecv' });
   if (sessionType === 'video') {
-    peerConnection.addTransceiver('video', { direction: 'recvonly' });
+    activePc.addTransceiver('video', { direction: 'recvonly' });
   }
 
   // Acquire local microphone for 2-way audio if available
@@ -671,32 +757,42 @@ async function startWebRtcSession(sessionType, isIncomingOffer) {
   }
 
   // Create offer if dashboard initiates
-  if (!isIncomingOffer) {
-    const offer = await peerConnection.createOffer();
-    await peerConnection.setLocalDescription(offer);
-    
+  if (!isIncomingOffer && activePc === peerConnection) {
+    const offer = await activePc.createOffer();
+    await activePc.setLocalDescription(offer);
+
     ws.send(JSON.stringify({
       type: 'webrtc-offer',
-      payload: offer
+      payload: { type: offer.type, sdp: offer.sdp, sessionId: currentSessionId }
     }));
   }
 }
 
 async function handleRemoteOffer(offer) {
   await startWebRtcSession('video', true);
-  await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+  await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: offer.type || 'offer', sdp: offer.sdp }));
   const answer = await peerConnection.createAnswer();
   await peerConnection.setLocalDescription(answer);
 
   ws.send(JSON.stringify({
     type: 'webrtc-answer',
-    payload: answer
+    payload: { type: answer.type, sdp: answer.sdp, sessionId: currentSessionId }
   }));
 }
 
 function onSessionConnected() {
-  addLogEntry('Session', 'WebRTC media channel active and streaming!', 'session');
-  
+  if (!sessionTimerInterval) {
+    addLogEntry('Session', 'WebRTC media channel active and streaming!', 'session');
+    sessionSeconds = 0;
+    sessionTimerInterval = setInterval(() => {
+      sessionSeconds++;
+      const mins = String(Math.floor(sessionSeconds / 60)).padStart(2, '0');
+      const secs = String(sessionSeconds % 60).padStart(2, '0');
+      sessionTimer.textContent = `${mins}:${secs}`;
+      updateVideoHud();
+    }, 1000);
+  }
+
   sessionPill.textContent = (currentSessionType === 'video') ? 'Live Video Active' : 'Live Audio Active';
   sessionPill.className = 'badge badge-success';
   liveDot.classList.add('active');
@@ -713,18 +809,6 @@ function onSessionConnected() {
   } else {
     videoPlaceholder.classList.add('hidden');
   }
-
-  // Start Session Timer
-  sessionSeconds = 0;
-  clearInterval(sessionTimerInterval);
-  sessionTimerInterval = setInterval(() => {
-    sessionSeconds++;
-    const mins = String(Math.floor(sessionSeconds / 60)).padStart(2, '0');
-    const secs = String(sessionSeconds % 60).padStart(2, '0');
-    sessionTimer.textContent = `${mins}:${secs}`;
-    
-    updateVideoHud();
-  }, 1000);
 }
 
 function updateVideoHud() {
@@ -853,12 +937,15 @@ endSessionBtn.addEventListener('click', () => {
 });
 
 function endSessionLocally(notifyPeer) {
+  clearSessionRequestTimeout();
   if (notifyPeer && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({
       type: 'session-end',
-      payload: { reason: 'Ended by parent dashboard' }
+      payload: { sessionId: currentSessionId, reason: 'Ended by parent dashboard' }
     }));
   }
+
+  currentSessionId = null;
 
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
     mediaRecorder.stop();
@@ -880,7 +967,10 @@ function endSessionLocally(notifyPeer) {
   }
 
   remoteVideo.srcObject = null;
-  clearInterval(sessionTimerInterval);
+  if (sessionTimerInterval) {
+    clearInterval(sessionTimerInterval);
+    sessionTimerInterval = null;
+  }
   sessionSeconds = 0;
   sessionTimer.textContent = '00:00';
   isRecordingConsented = false;

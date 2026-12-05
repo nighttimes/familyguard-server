@@ -17,6 +17,7 @@ let currentPairingCode = '123456'; // Default pairing code
 const validPairingCodes = new Set(['123456']);
 let pairedToken = null;
 let activeSession = null;
+const activeSessions = new Map();
 let lastAndroidTelemetry = null;
 const pendingConnectionTests = new Map();
 const auditLogs = [];
@@ -69,16 +70,23 @@ app.get('/api/status', (req, res) => {
       dashboard: connectedDashboards.size,
       android: Array.from(connectedAndroids).filter(s => s.readyState === WebSocket.OPEN).length
     },
+    androidDevices: getAndroidDevicesList(),
     lastAndroidTelemetry
   });
 });
 
 app.post('/api/connection-test', (req, res) => {
+  const targetDeviceId = req.body?.deviceId || null;
   const openAndroids = Array.from(connectedAndroids).filter(s => s.readyState === WebSocket.OPEN);
-  if (openAndroids.length === 0) {
+  const targets = targetDeviceId
+    ? openAndroids.filter(s => s.deviceId === targetDeviceId)
+    : openAndroids;
+
+  if (targets.length === 0) {
     return res.json({
       success: false,
-      androidOnline: false,
+      androidOnline: openAndroids.length > 0,
+      androidDevices: getAndroidDevicesList(),
       reason: 'Android device is not connected to server yet.',
       serverTime: new Date().toISOString()
     });
@@ -93,18 +101,19 @@ app.post('/api/connection-test', (req, res) => {
     if (settled) return;
     settled = true;
     pendingConnectionTests.delete(testId);
-    // Clean up unresponsive stale android sockets so the device triggers clean reconnect
-    for (const androidSock of openAndroids) {
-      logEvent('watchdog', 'stale_android_socket_terminated', { testId });
+    // Clean up unresponsive stale target android sockets so the device triggers clean reconnect
+    for (const androidSock of targets) {
+      logEvent('watchdog', 'stale_android_socket_terminated', { testId, deviceId: androidSock.deviceId });
       connectedAndroids.delete(androidSock);
       try { androidSock.terminate(); } catch (e) {}
     }
-    broadcastToDashboards({ type: 'peer-status', role: 'android', status: 'offline' });
+    broadcastDeviceList();
     res.json({
       success: false,
       testId,
       timedOut: true,
-      androidOnline: false,
+      androidOnline: Array.from(connectedAndroids).some(s => s.readyState === WebSocket.OPEN),
+      androidDevices: getAndroidDevicesList(),
       reason: 'Mobile did not answer wake probe. Stale connection reset.'
     });
   }, timeoutMs);
@@ -119,11 +128,14 @@ app.post('/api/connection-test', (req, res) => {
     }
   });
 
-  logEvent('session', 'connection_test_started', { testId, source: 'http' });
-  broadcastToAndroids({
+  logEvent('session', 'connection_test_started', { testId, source: 'http', targetDeviceId });
+  const probeMsg = JSON.stringify({
     type: 'connection-test',
     payload: { testId, requestedAt: new Date().toISOString(), wakeUp: true }
   });
+  for (const sock of targets) {
+    if (sock.readyState === WebSocket.OPEN) sock.send(probeMsg);
+  }
 });
 
 app.post('/api/pair/generate', (req, res) => {
@@ -159,6 +171,42 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 
 const connectedDashboards = new Set();
 const connectedAndroids = new Set();
+
+function getAndroidDevicesList() {
+  const list = [];
+  for (const sock of connectedAndroids) {
+    if (sock.readyState === WebSocket.OPEN) {
+      list.push({
+        deviceId: sock.deviceId || 'default',
+        deviceName: sock.deviceName || 'Android Device',
+        connectedAt: sock.connectedAt,
+        telemetry: sock.lastTelemetry || null
+      });
+    }
+  }
+  return list;
+}
+
+function pickTargetAndroid(targetDeviceId) {
+  const open = Array.from(connectedAndroids).filter(s => s.readyState === WebSocket.OPEN);
+  if (open.length === 0) return null;
+  if (targetDeviceId) {
+    const match = open.find(s => s.deviceId === targetDeviceId);
+    if (match) return match;
+  }
+  // Most recently connected/registered Android device
+  return open[open.length - 1];
+}
+
+function broadcastDeviceList() {
+  const list = getAndroidDevicesList();
+  broadcastToDashboards({
+    type: 'peer-status',
+    role: 'android',
+    status: list.length > 0 ? 'online' : 'offline',
+    androidDevices: list
+  });
+}
 
 function broadcastToDashboards(message) {
   const payload = JSON.stringify(message);
@@ -205,22 +253,54 @@ wss.on('connection', (ws, req) => {
     if (clientRole === 'dashboard') {
       connectedDashboards.delete(ws);
       logEvent('websocket', 'dashboard_disconnected');
+      // End any session owned exclusively by this dashboard tab
+      if (ws.activeSessionId && activeSessions.has(ws.activeSessionId)) {
+        const s = activeSessions.get(ws.activeSessionId);
+        activeSessions.delete(ws.activeSessionId);
+        if (activeSession?.id === s.id) activeSession = null;
+        if (s.androidWs && s.androidWs.readyState === WebSocket.OPEN) {
+          s.androidWs.activeSessionId = null;
+          s.androidWs.send(JSON.stringify({
+            type: 'session-ended',
+            payload: { sessionId: s.id, endedBy: 'dashboard', reason: 'Dashboard tab closed' }
+          }));
+        }
+      }
       if (connectedDashboards.size === 0) {
         broadcastToAndroids({ type: 'peer-status', role: 'dashboard', status: 'offline' });
       }
     } else if (clientRole === 'android') {
       const wasActiveAndroid = connectedAndroids.delete(ws);
-      logEvent('websocket', 'android_disconnected');
-      // Only clear session and notify dashboards if no newer replacement Android socket is online
-      if (wasActiveAndroid && connectedAndroids.size === 0) {
-        if (activeSession) {
+      logEvent('websocket', 'android_disconnected', { deviceId: ws.deviceId, deviceName: ws.deviceName });
+      if (ws.activeSessionId && activeSessions.has(ws.activeSessionId)) {
+        const s = activeSessions.get(ws.activeSessionId);
+        activeSessions.delete(ws.activeSessionId);
+        if (activeSession?.id === s.id) activeSession = null;
+        if (s.dashboardWs && s.dashboardWs.readyState === WebSocket.OPEN) {
+          s.dashboardWs.activeSessionId = null;
+          s.dashboardWs.send(JSON.stringify({
+            type: 'session-ended',
+            payload: { sessionId: s.id, endedBy: 'android', reason: 'Device disconnected' }
+          }));
+        }
+      }
+      if (wasActiveAndroid) {
+        if (connectedAndroids.size === 0 && activeSession) {
           logEvent('session', 'session_terminated_device_disconnect');
           activeSession = null;
         }
-        broadcastToDashboards({ type: 'peer-status', role: 'android', status: 'offline' });
+        broadcastDeviceList();
       }
     }
   });
+
+  function resolveSessionFor(socket, payload) {
+    const sId = payload?.sessionId || socket.activeSessionId || activeSession?.id;
+    if (sId && activeSessions.has(sId)) {
+      return activeSessions.get(sId);
+    }
+    return null;
+  }
 
   function handleMessage(socket, msg) {
     const { type, payload } = msg;
@@ -232,19 +312,23 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'register': {
-        const { role, code, token } = payload || {};
+        const { role, code, token, deviceId, deviceName } = payload || {};
 
         if (role === 'dashboard') {
+          socket.clientId = crypto.randomUUID();
           connectedDashboards.add(socket);
           clientRole = 'dashboard';
           clientToken = pairedToken || 'dashboard-local';
-          logEvent('auth', 'dashboard_registered', { ip: clientIp });
+          const devices = getAndroidDevicesList();
+          logEvent('auth', 'dashboard_registered', { ip: clientIp, clientId: socket.clientId });
           socket.send(JSON.stringify({
             type: 'register-result',
             success: true,
             role: 'dashboard',
+            clientId: socket.clientId,
             token: clientToken,
-            androidOnline: connectedAndroids.size > 0,
+            androidOnline: devices.length > 0,
+            androidDevices: devices,
             activeSession
           }));
           return;
@@ -270,9 +354,12 @@ wss.on('connection', (ws, req) => {
           pairedToken = crypto.randomBytes(16).toString('hex');
         }
 
-        // Clean up any stale android connections
+        const resolvedDeviceId = (deviceId && String(deviceId).trim()) || 'default-android';
+        const resolvedDeviceName = (deviceName && String(deviceName).trim()) || 'Android Device';
+
+        // Only close stale sockets belonging to the SAME deviceId (multi-phone friendly!)
         for (const existingSocket of connectedAndroids) {
-          if (existingSocket !== socket) {
+          if (existingSocket !== socket && existingSocket.deviceId === resolvedDeviceId) {
             try { existingSocket.close(); } catch (e) {}
             connectedAndroids.delete(existingSocket);
           }
@@ -280,41 +367,51 @@ wss.on('connection', (ws, req) => {
 
         clientRole = 'android';
         clientToken = pairedToken;
+        socket.deviceId = resolvedDeviceId;
+        socket.deviceName = resolvedDeviceName;
+        socket.connectedAt = new Date().toISOString();
         connectedAndroids.add(socket);
-        logEvent('auth', 'android_registered', { ip: clientIp });
+        logEvent('auth', 'android_registered', { ip: clientIp, deviceId: resolvedDeviceId, deviceName: resolvedDeviceName });
         socket.send(JSON.stringify({
           type: 'register-result',
           success: true,
           role: 'android',
+          deviceId: resolvedDeviceId,
           token: pairedToken,
           activeSession
         }));
-        broadcastToDashboards({ type: 'peer-status', role: 'android', status: 'online' });
+        broadcastDeviceList();
         break;
       }
 
       case 'device-status': {
         // Android reports battery, camera state, permissions, wifi
-        lastAndroidTelemetry = { ...payload, updatedAt: new Date().toISOString() };
+        socket.lastTelemetry = { ...payload, deviceId: socket.deviceId, deviceName: socket.deviceName, updatedAt: new Date().toISOString() };
+        lastAndroidTelemetry = socket.lastTelemetry;
         broadcastToDashboards({
           type: 'device-status',
-          payload
+          payload: socket.lastTelemetry
         });
         break;
       }
 
       case 'connection-test': {
         const testId = payload?.testId || crypto.randomUUID();
+        const targetDeviceId = payload?.targetDeviceId || null;
         const openAndroids = Array.from(connectedAndroids).filter(s => s.readyState === WebSocket.OPEN);
+        const targets = targetDeviceId
+          ? openAndroids.filter(s => s.deviceId === targetDeviceId)
+          : openAndroids;
 
-        if (openAndroids.length === 0) {
+        if (targets.length === 0) {
           socket.send(JSON.stringify({
             type: 'connection-test-result',
             payload: {
               testId,
               success: false,
-              androidOnline: false,
-              reason: 'Android device is currently offline or still waking up.'
+              androidOnline: openAndroids.length > 0,
+              androidDevices: getAndroidDevicesList(),
+              reason: 'Target Android device is currently offline or still waking up.'
             }
           }));
           return;
@@ -328,21 +425,20 @@ wss.on('connection', (ws, req) => {
           if (settled) return;
           settled = true;
           pendingConnectionTests.delete(testId);
-          for (const androidSock of openAndroids) {
-            logEvent('watchdog', 'stale_android_socket_terminated', { testId });
+          for (const androidSock of targets) {
+            logEvent('watchdog', 'stale_android_socket_terminated', { testId, deviceId: androidSock.deviceId });
             connectedAndroids.delete(androidSock);
             try { androidSock.terminate(); } catch (e) {}
           }
-          if (connectedAndroids.size === 0) {
-            broadcastToDashboards({ type: 'peer-status', role: 'android', status: 'offline' });
-          }
+          broadcastDeviceList();
           socket.send(JSON.stringify({
             type: 'connection-test-result',
             payload: {
               testId,
               success: false,
               timedOut: true,
-              androidOnline: false,
+              androidOnline: Array.from(connectedAndroids).some(s => s.readyState === WebSocket.OPEN),
+              androidDevices: getAndroidDevicesList(),
               reason: 'Mobile did not answer wake probe. Stale socket cleared; waiting for auto-reconnect.'
             }
           }));
@@ -363,11 +459,14 @@ wss.on('connection', (ws, req) => {
           }
         });
 
-        logEvent('session', 'connection_test_started', { testId, source: 'dashboard' });
-        broadcastToAndroids({
+        logEvent('session', 'connection_test_started', { testId, source: 'dashboard', targetDeviceId });
+        const probePayload = JSON.stringify({
           type: 'connection-test',
           payload: { testId, requestedAt: new Date().toISOString(), wakeUp: true }
         });
+        for (const sock of targets) {
+          if (sock.readyState === WebSocket.OPEN) sock.send(probePayload);
+        }
         break;
       }
 
@@ -375,90 +474,133 @@ wss.on('connection', (ws, req) => {
         const testId = payload?.testId;
         const entry = testId ? pendingConnectionTests.get(testId) : null;
         const roundTripMs = entry ? (Date.now() - entry.startedAt) : null;
-        lastAndroidTelemetry = { ...payload, updatedAt: new Date().toISOString() };
+        const enriched = {
+          ...payload,
+          deviceId: socket.deviceId || payload?.deviceId,
+          deviceName: socket.deviceName || payload?.deviceName,
+          updatedAt: new Date().toISOString()
+        };
+        socket.lastTelemetry = enriched;
+        lastAndroidTelemetry = enriched;
 
-        logEvent('session', 'connection_test_passed', { testId, roundTripMs });
+        logEvent('session', 'connection_test_passed', { testId, roundTripMs, deviceId: socket.deviceId, deviceName: socket.deviceName });
+
+        const resultObj = {
+          testId,
+          success: true,
+          androidOnline: true,
+          androidDevices: getAndroidDevicesList(),
+          roundTripMs,
+          telemetry: enriched
+        };
 
         if (entry) {
           pendingConnectionTests.delete(testId);
-          entry.resolve({
-            testId,
-            success: true,
-            androidOnline: true,
-            roundTripMs,
-            telemetry: payload
-          });
+          entry.resolve(resultObj);
         } else {
           broadcastToDashboards({
             type: 'connection-test-result',
-            payload: {
-              testId,
-              success: true,
-              androidOnline: true,
-              roundTripMs,
-              telemetry: payload
-            }
+            payload: resultObj
           });
         }
         break;
       }
 
       case 'session-request': {
-        // Dashboard initiates a session request
-        if (connectedAndroids.size === 0) {
+        // Dashboard initiates a targeted 1-to-1 session request
+        const targetDeviceId = payload?.targetDeviceId || null;
+        const targetAndroid = pickTargetAndroid(targetDeviceId);
+        if (!targetAndroid) {
           socket.send(JSON.stringify({
             type: 'session-error',
-            message: 'Android device is currently offline.'
+            message: 'Target Android device is currently offline.'
           }));
           return;
         }
 
-        activeSession = null; // Reset any previous stale session
+        // End any prior session held by this specific dashboard tab cleanly
+        if (socket.activeSessionId && activeSessions.has(socket.activeSessionId)) {
+          activeSessions.delete(socket.activeSessionId);
+        }
+
         const sessionId = crypto.randomUUID();
+        const sessionObj = {
+          id: sessionId,
+          dashboardWs: socket,
+          androidWs: targetAndroid,
+          startedAt: new Date().toISOString(),
+          type: payload?.sessionType || 'video',
+          recordingAuthorized: false
+        };
+        activeSessions.set(sessionId, sessionObj);
+        socket.activeSessionId = sessionId;
+        targetAndroid.activeSessionId = sessionId;
+        activeSession = {
+          id: sessionId,
+          startedAt: sessionObj.startedAt,
+          type: sessionObj.type,
+          recordingAuthorized: false
+        };
+
         logEvent('session', 'session_requested_by_dashboard', {
           sessionId,
-          type: payload?.sessionType || 'video'
+          type: sessionObj.type,
+          targetDeviceId: targetAndroid.deviceId,
+          targetDeviceName: targetAndroid.deviceName
         });
 
-        broadcastToAndroids({
+        targetAndroid.send(JSON.stringify({
           type: 'session-request',
           payload: {
             sessionId,
-            sessionType: payload?.sessionType || 'video',
+            sessionType: sessionObj.type,
             requester: 'Windows Dashboard (Parent)',
             timestamp: new Date().toISOString()
           }
-        });
+        }));
         break;
       }
 
       case 'session-response': {
-        // Android user accepts or rejects
+        // Route strictly back to the requesting dashboard tab ONLY
         const { sessionId, accepted, reason, sessionType } = payload || {};
+        const session = resolveSessionFor(socket, payload);
         if (accepted) {
+          if (session) {
+            session.startedAt = new Date().toISOString();
+          }
           activeSession = {
             id: sessionId,
             startedAt: new Date().toISOString(),
             type: sessionType || 'video',
             recordingAuthorized: false
           };
-          logEvent('session', 'session_accepted_by_device', { sessionId, sessionType });
+          logEvent('session', 'session_accepted_by_device', { sessionId, sessionType, deviceName: socket.deviceName });
         } else {
           logEvent('session', 'session_rejected_by_device', { sessionId, reason });
+          if (session) activeSessions.delete(session.id);
           activeSession = null;
         }
 
-        broadcastToDashboards({
+        const respMsg = JSON.stringify({
           type: 'session-response',
           payload: { sessionId, accepted, reason, sessionType }
         });
+        if (session?.dashboardWs && session.dashboardWs.readyState === WebSocket.OPEN) {
+          session.dashboardWs.send(respMsg);
+        } else {
+          broadcastToDashboards(JSON.parse(respMsg));
+        }
         break;
       }
 
       case 'webrtc-offer': {
         logEvent('webrtc', 'offer_relayed');
-        // Relay to opposing peer
-        if (clientRole === 'dashboard') {
+        const session = resolveSessionFor(socket, payload);
+        const target = (clientRole === 'dashboard') ? session?.androidWs : session?.dashboardWs;
+        if (target && target.readyState === WebSocket.OPEN) {
+          target.send(JSON.stringify({ type: 'webrtc-offer', payload }));
+        } else if (clientRole === 'dashboard') {
           broadcastToAndroids({ type: 'webrtc-offer', payload });
         } else {
           broadcastToDashboards({ type: 'webrtc-offer', payload });
@@ -468,7 +610,11 @@ wss.on('connection', (ws, req) => {
 
       case 'webrtc-answer': {
         logEvent('webrtc', 'answer_relayed');
-        if (clientRole === 'dashboard') {
+        const session = resolveSessionFor(socket, payload);
+        const target = (clientRole === 'dashboard') ? session?.androidWs : session?.dashboardWs;
+        if (target && target.readyState === WebSocket.OPEN) {
+          target.send(JSON.stringify({ type: 'webrtc-answer', payload }));
+        } else if (clientRole === 'dashboard') {
           broadcastToAndroids({ type: 'webrtc-answer', payload });
         } else {
           broadcastToDashboards({ type: 'webrtc-answer', payload });
@@ -477,61 +623,103 @@ wss.on('connection', (ws, req) => {
       }
 
       case 'ice-candidate': {
+        const session = resolveSessionFor(socket, payload);
         if (clientRole === 'dashboard') {
-          // If browser candidate has an mDNS .local address, replace with server's local LAN IP
-          // so Android device can connect directly over Wi-Fi without mDNS failure
-          if (payload && typeof payload.candidate === 'string') {
-            const localIps = getLocalIpAddresses();
-            const lanIp = localIps.find(i => !i.ip.startsWith('169.254'))?.ip || '127.0.0.1';
-            payload.candidate = payload.candidate.replace(/[a-f0-9-]+\.local/gi, lanIp);
+          // Only replace mDNS .local when server itself is on a local LAN IP (not cloud internal IP)
+          if (payload && typeof payload.candidate === 'string' && payload.candidate.includes('.local')) {
+            const isLocalServer = clientIp === '127.0.0.1' || clientIp === '::1' || clientIp?.startsWith('::ffff:192.168.') || clientIp?.startsWith('192.168.');
+            if (isLocalServer) {
+              const localIps = getLocalIpAddresses();
+              const lanIp = localIps.find(i => !i.ip.startsWith('169.254'))?.ip;
+              if (lanIp) {
+                payload.candidate = payload.candidate.replace(/[a-f0-9-]+\.local/gi, lanIp);
+              }
+            }
           }
-          broadcastToAndroids({ type: 'ice-candidate', payload });
+          const target = session?.androidWs;
+          if (target && target.readyState === WebSocket.OPEN) {
+            target.send(JSON.stringify({ type: 'ice-candidate', payload }));
+          } else {
+            broadcastToAndroids({ type: 'ice-candidate', payload });
+          }
         } else {
-          broadcastToDashboards({ type: 'ice-candidate', payload });
+          const target = session?.dashboardWs;
+          if (target && target.readyState === WebSocket.OPEN) {
+            target.send(JSON.stringify({ type: 'ice-candidate', payload }));
+          } else {
+            broadcastToDashboards({ type: 'ice-candidate', payload });
+          }
         }
         break;
       }
 
       case 'camera-switch': {
         logEvent('session', 'camera_switch_requested', payload);
-        broadcastToAndroids({ type: 'camera-switch', payload });
+        const session = resolveSessionFor(socket, payload);
+        if (session?.androidWs && session.androidWs.readyState === WebSocket.OPEN) {
+          session.androidWs.send(JSON.stringify({ type: 'camera-switch', payload }));
+        } else {
+          broadcastToAndroids({ type: 'camera-switch', payload });
+        }
         break;
       }
 
       case 'recording-consent-request': {
         logEvent('privacy', 'recording_consent_requested_by_dashboard');
-        broadcastToAndroids({
+        const session = resolveSessionFor(socket, payload);
+        const recReq = {
           type: 'recording-consent-request',
           payload: {
             message: 'Laptop dashboard requested permission to record audio/video.',
             timestamp: new Date().toISOString()
           }
-        });
+        };
+        if (session?.androidWs && session.androidWs.readyState === WebSocket.OPEN) {
+          session.androidWs.send(JSON.stringify(recReq));
+        } else {
+          broadcastToAndroids(recReq);
+        }
         break;
       }
 
       case 'recording-consent-response': {
         const { consented } = payload || {};
-        if (activeSession) {
-          activeSession.recordingAuthorized = consented;
-        }
+        const session = resolveSessionFor(socket, payload);
+        if (session) session.recordingAuthorized = consented;
+        if (activeSession) activeSession.recordingAuthorized = consented;
         logEvent('privacy', consented ? 'recording_consent_granted' : 'recording_consent_denied');
-        broadcastToDashboards({
-          type: 'recording-consent-response',
-          payload: { consented }
-        });
+        const resp = { type: 'recording-consent-response', payload: { consented } };
+        if (session?.dashboardWs && session.dashboardWs.readyState === WebSocket.OPEN) {
+          session.dashboardWs.send(JSON.stringify(resp));
+        } else {
+          broadcastToDashboards(resp);
+        }
         break;
       }
 
       case 'session-end': {
         const endedBy = clientRole;
+        const session = resolveSessionFor(socket, payload);
         logEvent('session', 'session_ended', { endedBy, reason: payload?.reason });
+        if (session) {
+          activeSessions.delete(session.id);
+          if (session.dashboardWs) session.dashboardWs.activeSessionId = null;
+          if (session.androidWs) session.androidWs.activeSessionId = null;
+        }
         activeSession = null;
-        // Only forward to the opposing peer to avoid infinite ping-pong loops
+        const endMsg = { type: 'session-ended', payload: { sessionId: session?.id, endedBy, reason: payload?.reason } };
         if (clientRole === 'dashboard') {
-          broadcastToAndroids({ type: 'session-ended', payload: { endedBy, reason: payload?.reason } });
+          if (session?.androidWs && session.androidWs.readyState === WebSocket.OPEN) {
+            session.androidWs.send(JSON.stringify(endMsg));
+          } else {
+            broadcastToAndroids(endMsg);
+          }
         } else if (clientRole === 'android') {
-          broadcastToDashboards({ type: 'session-ended', payload: { endedBy, reason: payload?.reason } });
+          if (session?.dashboardWs && session.dashboardWs.readyState === WebSocket.OPEN) {
+            session.dashboardWs.send(JSON.stringify(endMsg));
+          } else {
+            broadcastToDashboards(endMsg);
+          }
         }
         break;
       }
@@ -570,9 +758,9 @@ const heartbeatInterval = setInterval(() => {
     ws.isAlive = false;
     try { ws.ping(); } catch (e) {}
   }
-  if (androidDropped && connectedAndroids.size === 0) {
-    if (activeSession) activeSession = null;
-    broadcastToDashboards({ type: 'peer-status', role: 'android', status: 'offline' });
+  if (androidDropped) {
+    if (connectedAndroids.size === 0 && activeSession) activeSession = null;
+    broadcastDeviceList();
   }
 }, 20000);
 
