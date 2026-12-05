@@ -60,10 +60,27 @@
             </div>
           </div>
 
+          <!-- Connection Test & Wake Status Strip -->
+          <div id="connectionTestBanner" class="connection-test-banner">
+            <div class="test-banner-header">
+              <span id="testBannerIcon">🛰️</span>
+              <strong id="testBannerTitle">Connection Diagnostics Ready</strong>
+              <span id="testBannerRtt" class="badge badge-neutral">Idle</span>
+            </div>
+            <div class="test-steps-row">
+              <span id="stepServer" class="test-step">1. Server: Pending</span>
+              <span id="stepMobileWake" class="test-step">2. Mobile Wake: Pending</span>
+              <span id="stepMediaReady" class="test-step">3. Camera/Mic: Pending</span>
+            </div>
+          </div>
+
           <!-- Live Session Controls -->
           <div class="controls-toolbar">
             <!-- Idle / Not in session controls -->
             <div class="btn-group" id="requestControls">
+              <button id="testWakeBtn" class="btn btn-warning">
+                🔍 Test & Wake Mobile
+              </button>
               <button id="requestVideoBtn" class="btn btn-primary" disabled>
                 📹 Request Live Video
               </button>

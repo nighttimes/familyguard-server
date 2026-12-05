@@ -14,6 +14,8 @@ let isParentMicMuted = false;
 let isRecordingConsented = false;
 let pairingToken = null;
 let rttPingInterval = null;
+let activeConnectionTest = null;
+let sessionRequestTimeout = null;
 
 // DOM Elements
 const networkPill = document.getElementById('networkPill');
@@ -30,8 +32,15 @@ const sessionTimer = document.getElementById('sessionTimer');
 const fullscreenBtn = document.getElementById('fullscreenBtn');
 const requestControls = document.getElementById('requestControls');
 const activeControls = document.getElementById('activeControls');
+const testWakeBtn = document.getElementById('testWakeBtn');
 const requestVideoBtn = document.getElementById('requestVideoBtn');
 const requestAudioBtn = document.getElementById('requestAudioBtn');
+const testBannerIcon = document.getElementById('testBannerIcon');
+const testBannerTitle = document.getElementById('testBannerTitle');
+const testBannerRtt = document.getElementById('testBannerRtt');
+const stepServer = document.getElementById('stepServer');
+const stepMobileWake = document.getElementById('stepMobileWake');
+const stepMediaReady = document.getElementById('stepMediaReady');
 const cameraSwitchBtn = document.getElementById('cameraSwitchBtn');
 const toggleMicBtn = document.getElementById('toggleMicBtn');
 const toggleAudioBtn = document.getElementById('toggleAudioBtn');
@@ -91,8 +100,14 @@ async function initServerStatus() {
     
     pairingPinDisplay.textContent = data.pairingCode || '------';
     
-    // Display local IPs
-    if (data.localIps && data.localIps.length > 0) {
+    // Display server address / local IPs
+    const isCloud = !['localhost', '127.0.0.1'].includes(window.location.hostname) &&
+                    !/^\d+\.\d+\.\d+\.\d+$/.test(window.location.hostname);
+    if (isCloud) {
+      localIpList.innerHTML = `<li><strong>Cloud:</strong> ${window.location.origin}</li>`;
+      networkPill.textContent = `Cloud: ${window.location.hostname}`;
+      networkPill.className = 'badge badge-success';
+    } else if (data.localIps && data.localIps.length > 0) {
       localIpList.innerHTML = data.localIps
         .map(entry => `<li><strong>${entry.interface}:</strong> ${entry.ip}:${data.port}</li>`)
         .join('');
@@ -101,6 +116,10 @@ async function initServerStatus() {
     } else {
       localIpList.innerHTML = `<li>localhost:${data.port}</li>`;
       networkPill.textContent = `Localhost:${data.port}`;
+    }
+
+    if (data.lastAndroidTelemetry) {
+      applyTelemetryToUi(data.lastAndroidTelemetry, null);
     }
 
     if (data.connectedDevices.android > 0) {
@@ -117,16 +136,21 @@ async function initServerStatus() {
 
 // Setup WebSocket Connection
 function connectWebSocket() {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const wsUrl = `${protocol}//${window.location.host}/ws`;
 
   addLogEntry('WS', `Connecting to signaling server at ${wsUrl}...`, 'system');
-  ws = new WebSocket(wsUrl);
+  const socket = new WebSocket(wsUrl);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (socket !== ws) return;
     addLogEntry('WS', 'Signaling channel established', 'system');
     // Register as dashboard
-    ws.send(JSON.stringify({
+    socket.send(JSON.stringify({
       type: 'register',
       payload: {
         role: 'dashboard'
@@ -136,7 +160,8 @@ function connectWebSocket() {
     startHeartbeat();
   };
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (socket !== ws) return;
     try {
       const msg = JSON.parse(event.data);
       handleSignalingMessage(msg);
@@ -145,14 +170,16 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (socket !== ws) return;
+    ws = null;
     addLogEntry('WS', 'Signaling connection closed. Reconnecting in 3s...', 'security');
     setAndroidOnline(false);
     stopHeartbeat();
     setTimeout(connectWebSocket, 3000);
   };
 
-  ws.onerror = (err) => {
+  socket.onerror = (err) => {
     console.error('WebSocket error:', err);
   };
 }
@@ -188,9 +215,7 @@ async function handleSignalingMessage(msg) {
       if (msg.success) {
         pairingToken = msg.token;
         addLogEntry('Auth', 'Dashboard authenticated successfully', 'system');
-        if (msg.androidOnline) {
-          setAndroidOnline(true);
-        }
+        setAndroidOnline(Boolean(msg.androidOnline));
       } else {
         addLogEntry('Auth', `Authentication rejected: ${msg.message}`, 'security');
       }
@@ -218,17 +243,43 @@ async function handleSignalingMessage(msg) {
     }
 
     case 'session-response': {
+      clearSessionRequestTimeout();
       const { accepted, reason, sessionType } = payload || {};
       if (accepted) {
         addLogEntry('Session', `Android user accepted ${sessionType} session request!`, 'session');
         placeholderTitle.textContent = 'Connecting Live Feed...';
-        placeholderSubtitle.textContent = 'Authorization granted! Establishing encrypted direct Wi-Fi stream...';
+        placeholderSubtitle.textContent = 'Authorization granted! Establishing encrypted stream...';
         placeholderIcon.textContent = '🔄';
         await startWebRtcSession(sessionType, false); // Dashboard will create offer
       } else {
         addLogEntry('Session', `Android user rejected session request. Reason: ${reason || 'User declined'}`, 'security');
         alert(`Session Request Rejected: ${reason || 'Android device user declined the request.'}`);
         resetSessionUI();
+      }
+      break;
+    }
+
+    case 'session-error': {
+      clearSessionRequestTimeout();
+      const errMsg = msg.message || 'Android device could not start session.';
+      addLogEntry('Session', `Session error: ${errMsg}`, 'security');
+      placeholderIcon.textContent = '⚠️';
+      placeholderTitle.textContent = 'Device Not Responding';
+      placeholderSubtitle.textContent = `${errMsg} Click "Test & Wake Mobile" to wake it from sleep.`;
+      requestVideoBtn.disabled = false;
+      requestAudioBtn.disabled = false;
+      if (testWakeBtn) testWakeBtn.disabled = false;
+      break;
+    }
+
+    case 'connection-test-result': {
+      const resPayload = payload || {};
+      if (activeConnectionTest && (!resPayload.testId || resPayload.testId === activeConnectionTest.testId)) {
+        const resolver = activeConnectionTest.resolve;
+        activeConnectionTest = null;
+        resolver(resPayload);
+      } else if (resPayload.success) {
+        applyTelemetryToUi(resPayload.telemetry, resPayload.roundTripMs);
       }
       break;
     }
@@ -297,6 +348,43 @@ async function handleSignalingMessage(msg) {
   }
 }
 
+function setTestStep(el, state, text) {
+  if (!el) return;
+  el.className = `test-step ${state || ''}`.trim();
+  el.textContent = text;
+}
+
+function applyTelemetryToUi(telemetry, roundTripMs) {
+  if (!telemetry) return;
+  if (telemetry.battery !== undefined) {
+    diagBattery.textContent = `${telemetry.battery}% ${telemetry.isCharging ? '⚡' : ''}`;
+  }
+  if (telemetry.network || telemetry.wifiSsid) {
+    diagWifi.textContent = telemetry.network || telemetry.wifiSsid || '--';
+  }
+  if (telemetry.hasCameraPermission !== undefined && telemetry.hasMicPermission !== undefined) {
+    const camOk = telemetry.hasCameraPermission ? '✓' : '✗';
+    const micOk = telemetry.hasMicPermission ? '✓' : '✗';
+    const overlayOk = telemetry.hasOverlayPermission !== false ? '✓' : '✗';
+    setTestStep(
+      stepMediaReady,
+      (telemetry.hasCameraPermission && telemetry.hasMicPermission) ? 'ok' : 'fail',
+      `3. Media: Cam ${camOk} | Mic ${micOk} | Bg ${overlayOk}`
+    );
+  }
+  if (roundTripMs !== null && roundTripMs !== undefined && testBannerRtt) {
+    testBannerRtt.textContent = `${roundTripMs} ms`;
+    testBannerRtt.className = 'badge badge-success';
+  }
+}
+
+function clearSessionRequestTimeout() {
+  if (sessionRequestTimeout) {
+    clearTimeout(sessionRequestTimeout);
+    sessionRequestTimeout = null;
+  }
+}
+
 function setAndroidOnline(online) {
   if (online) {
     androidPill.textContent = 'Android Online';
@@ -308,29 +396,202 @@ function setAndroidOnline(online) {
   } else {
     androidPill.textContent = 'Android Offline';
     androidPill.className = 'badge badge-danger';
-    pairingStatusMsg.textContent = 'Waiting for Android device connection...';
-    requestVideoBtn.disabled = true;
-    requestAudioBtn.disabled = true;
+    pairingStatusMsg.textContent = 'Phone asleep or offline — click "Test & Wake Mobile" or request a stream to wake.';
+    // Keep buttons clickable when WS is open so clicking triggers Connection Test & Wake first
+    const wsOpen = ws && ws.readyState === WebSocket.OPEN;
+    requestVideoBtn.disabled = !wsOpen;
+    requestAudioBtn.disabled = !wsOpen;
     if (peerConnection) {
       endSessionLocally(false);
     }
   }
 }
 
-// Request session from Android
+function sendConnectionTestProbe(timeoutMs = 6000) {
+  return new Promise((resolve) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      resolve({ success: false, androidOnline: false, reason: 'Dashboard WebSocket not connected' });
+      return;
+    }
+
+    const testId = (crypto.randomUUID ? crypto.randomUUID() : `test-${Date.now()}-${Math.random()}`);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (activeConnectionTest && activeConnectionTest.testId === testId) {
+        activeConnectionTest = null;
+      }
+      resolve({ success: false, timedOut: true, reason: 'Wake probe timed out' });
+    }, timeoutMs);
+
+    activeConnectionTest = {
+      testId,
+      resolve: (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(payload);
+      }
+    };
+
+    ws.send(JSON.stringify({
+      type: 'connection-test',
+      payload: { testId, wakeUp: true }
+    }));
+  });
+}
+
+async function ensureServerAndWsReady() {
+  setTestStep(stepServer, 'running', '1. Server: Checking...');
+  const res = await fetch('/api/status', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  await res.json();
+  setTestStep(stepServer, 'ok', '1. Server: Awake ✓');
+
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    connectWebSocket();
+    await new Promise((resolve, reject) => {
+      const start = Date.now();
+      const poll = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          clearInterval(poll);
+          resolve();
+        } else if (Date.now() - start > 8000) {
+          clearInterval(poll);
+          reject(new Error('WebSocket did not open in time'));
+        }
+      }, 150);
+    });
+  }
+}
+
+async function runConnectionTestAndWake({ autoStartType = null } = {}) {
+  if (testWakeBtn) testWakeBtn.disabled = true;
+  requestVideoBtn.disabled = true;
+  requestAudioBtn.disabled = true;
+
+  testBannerIcon.textContent = '🔍';
+  testBannerTitle.textContent = autoStartType
+    ? `Testing & Waking Mobile before ${autoStartType} stream...`
+    : 'Running Mobile Connection & Wake Test...';
+  testBannerRtt.textContent = 'Testing...';
+  testBannerRtt.className = 'badge badge-warning';
+  setTestStep(stepMobileWake, 'running', '2. Mobile Wake: Sending probe...');
+  setTestStep(stepMediaReady, '', '3. Camera/Mic: Checking...');
+
+  if (autoStartType) {
+    placeholderIcon.textContent = '📡';
+    placeholderTitle.textContent = 'Testing Mobile Connection...';
+    placeholderSubtitle.textContent = 'Waking phone app from sleep mode and verifying live channel...';
+  }
+
+  addLogEntry('ConnectionTest', 'Starting server & mobile wake-up probe...', 'system');
+
+  try {
+    await ensureServerAndWsReady();
+  } catch (err) {
+    testBannerIcon.textContent = '❌';
+    testBannerTitle.textContent = 'Cloud Server Unreachable / Waking Up';
+    testBannerRtt.textContent = 'Failed';
+    testBannerRtt.className = 'badge badge-danger';
+    setTestStep(stepServer, 'fail', '1. Server: Error');
+    setTestStep(stepMobileWake, 'fail', '2. Mobile Wake: Skipped');
+    addLogEntry('ConnectionTest', `Server check failed: ${err.message}`, 'security');
+    if (testWakeBtn) testWakeBtn.disabled = false;
+    requestVideoBtn.disabled = false;
+    requestAudioBtn.disabled = false;
+    if (autoStartType) resetSessionUI();
+    return false;
+  }
+
+  // Up to 3 wake probes (handles phone reconnecting after server cold start or Doze sleep)
+  let lastResult = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    setTestStep(stepMobileWake, 'running', `2. Mobile Wake: Probe ${attempt}/3...`);
+    if (autoStartType) {
+      placeholderSubtitle.textContent = `Sending wake signal to phone (attempt ${attempt}/3)...`;
+    }
+
+    lastResult = await sendConnectionTestProbe(5500);
+    if (lastResult && lastResult.success) {
+      setAndroidOnline(true);
+      applyTelemetryToUi(lastResult.telemetry, lastResult.roundTripMs);
+      testBannerIcon.textContent = '✅';
+      testBannerTitle.textContent = 'Mobile Awake, Active & Verified Ready!';
+      setTestStep(stepMobileWake, 'ok', `2. Mobile Wake: Active (${lastResult.roundTripMs ?? 0}ms) ✓`);
+      addLogEntry(
+        'ConnectionTest',
+        `Mobile awake & verified in ${lastResult.roundTripMs ?? 0}ms (Attempt ${attempt})`,
+        'session'
+      );
+
+      if (testWakeBtn) testWakeBtn.disabled = false;
+      if (autoStartType) {
+        sendSessionRequest(autoStartType);
+      } else {
+        requestVideoBtn.disabled = false;
+        requestAudioBtn.disabled = false;
+      }
+      return true;
+    }
+
+    if (attempt < 3) {
+      addLogEntry('ConnectionTest', `Attempt ${attempt} did not answer yet (${lastResult?.reason || 'sleeping'}), waiting for wake/reconnect...`, 'system');
+      await new Promise(r => setTimeout(r, 2500));
+    }
+  }
+
+  testBannerIcon.textContent = '⚠️';
+  testBannerTitle.textContent = 'Mobile Did Not Answer Wake Probe';
+  testBannerRtt.textContent = 'Offline';
+  testBannerRtt.className = 'badge badge-danger';
+  setTestStep(stepMobileWake, 'fail', '2. Mobile Wake: Offline / Asleep ✗');
+  setTestStep(stepMediaReady, 'fail', '3. Camera/Mic: Unverified');
+  addLogEntry('ConnectionTest', `Connection test failed after 3 attempts: ${lastResult?.reason || 'Offline'}`, 'security');
+
+  if (testWakeBtn) testWakeBtn.disabled = false;
+  requestVideoBtn.disabled = false;
+  requestAudioBtn.disabled = false;
+
+  if (autoStartType) {
+    placeholderIcon.textContent = '😴';
+    placeholderTitle.textContent = 'Mobile Asleep / Offline';
+    placeholderSubtitle.textContent = 'Phone did not respond to wake probes. Ensure mobile internet is on, then click "Test & Wake Mobile".';
+  }
+  return false;
+}
+
+// Request session from Android (runs pre-flight Connection Test & Wake first!)
 function requestSession(sessionType) {
+  runConnectionTestAndWake({ autoStartType: sessionType });
+}
+
+function sendSessionRequest(sessionType) {
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     alert('Signaling server is not connected.');
+    resetSessionUI();
     return;
   }
   currentSessionType = sessionType;
-  addLogEntry('Session', `Requesting ${sessionType} session from Android user...`, 'session');
-  
-  placeholderTitle.textContent = 'Requesting Session...';
-  placeholderSubtitle.textContent = 'Awaiting explicit authorization prompt on Android device...';
+  addLogEntry('Session', `Requesting ${sessionType} session from awakened Android device...`, 'session');
+
+  placeholderTitle.textContent = 'Starting Live Stream...';
+  placeholderSubtitle.textContent = 'Connection verified! Initializing camera/microphone on phone...';
   placeholderIcon.textContent = '⏳';
   requestVideoBtn.disabled = true;
   requestAudioBtn.disabled = true;
+
+  clearSessionRequestTimeout();
+  sessionRequestTimeout = setTimeout(() => {
+    addLogEntry('Session', 'Timed out waiting for Android stream start. Resetting controls.', 'security');
+    placeholderIcon.textContent = '⚠️';
+    placeholderTitle.textContent = 'Stream Start Timed Out';
+    placeholderSubtitle.textContent = 'Phone took too long to open camera/mic. Click "Test & Wake Mobile" and try again.';
+    requestVideoBtn.disabled = false;
+    requestAudioBtn.disabled = false;
+    if (testWakeBtn) testWakeBtn.disabled = false;
+  }, 15000);
 
   ws.send(JSON.stringify({
     type: 'session-request',
@@ -642,8 +903,10 @@ function resetSessionUI() {
   requestControls.classList.remove('hidden');
   activeControls.classList.add('hidden');
 
-  requestVideoBtn.disabled = !androidPill.classList.contains('badge-success');
-  requestAudioBtn.disabled = !androidPill.classList.contains('badge-success');
+  const wsOpen = ws && ws.readyState === WebSocket.OPEN;
+  requestVideoBtn.disabled = !wsOpen;
+  requestAudioBtn.disabled = !wsOpen;
+  if (testWakeBtn) testWakeBtn.disabled = false;
 
   diagPeerState.textContent = 'Closed';
   diagIceState.textContent = 'Disconnected';
@@ -671,7 +934,10 @@ regeneratePinBtn.addEventListener('click', async () => {
   }
 });
 
-// Event Listeners for Session Requests
+// Event Listeners for Connection Test & Session Requests
+if (testWakeBtn) {
+  testWakeBtn.addEventListener('click', () => runConnectionTestAndWake({ autoStartType: null }));
+}
 requestVideoBtn.addEventListener('click', () => requestSession('video'));
 requestAudioBtn.addEventListener('click', () => requestSession('audio'));
 

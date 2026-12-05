@@ -379,6 +379,61 @@ body {
 .text-success { color: var(--success); }
 .text-accent { color: var(--accent); }
 
+/* Connection Test & Wake Banner */
+.connection-test-banner {
+  padding: 12px 20px;
+  background: rgba(15, 23, 42, 0.75);
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.test-banner-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.test-banner-header strong {
+  flex: 1;
+}
+
+.test-steps-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.test-step {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-family: monospace;
+}
+
+.test-step.ok {
+  border-color: var(--success);
+  color: var(--success);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.test-step.running {
+  border-color: var(--warning);
+  color: var(--warning);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.test-step.fail {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: rgba(239, 68, 68, 0.12);
+}
+
 /* Sidebar */
 .sidebar {
   display: flex;
